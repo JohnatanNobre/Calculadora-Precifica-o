@@ -47,8 +47,18 @@ class UpdateClientTests(unittest.TestCase):
         with patch(
             "updater.urlopen",
             return_value=BytesIO(b'{"tag_name":"v1.0.0"}'),
-        ):
+        ) as open_url, patch("updater._create_ssl_context") as create_ssl_context:
             self.assertIsNone(find_update("1.0.0"))
+
+        self.assertEqual(
+            open_url.call_args.args[0].full_url,
+            "https://api.github.com/repos/"
+            "JohnatanNobre/Calculadora-Precifica-o/releases/latest",
+        )
+        self.assertIs(
+            open_url.call_args.kwargs["context"],
+            create_ssl_context.return_value,
+        )
 
     def test_rejects_assets_from_non_github_origins(self) -> None:
         response_data = {
@@ -101,11 +111,18 @@ class UpdateClientTests(unittest.TestCase):
                 BytesIO(f"{checksum} *installer.exe".encode("ascii")),
                 BytesIO(installer),
             ],
-        ):
+        ) as open_url, patch("updater._create_ssl_context") as create_ssl_context:
             installer_path = download_update(release)
 
         try:
             self.assertEqual(installer_path.read_bytes(), installer)
+            self.assertEqual(open_url.call_count, 2)
+            self.assertTrue(
+                all(
+                    call.kwargs["context"] is create_ssl_context.return_value
+                    for call in open_url.call_args_list
+                )
+            )
         finally:
             installer_path.unlink(missing_ok=True)
 

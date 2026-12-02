@@ -28,7 +28,7 @@ Instale o Python e o Inno Setup 6 e execute:
 .\build_installer.bat
 ```
 
-O instalador será criado em `dist\installer\ForjaNobre3D-Setup-1.0.0.exe`. Ele instala o aplicativo apenas para o usuário atual, sem exigir privilégios de administrador.
+O instalador será criado em `dist\installer\ForjaNobre3D-Setup-<versão>.exe`, conforme o número em `VERSION`. Ele instala o aplicativo apenas para o usuário atual, sem exigir privilégios de administrador.
 
 ## Atualizações
 
@@ -42,8 +42,9 @@ As releases são publicadas pelo GitHub Actions quando uma tag segue o formato `
 2. Crie e envie a tag correspondente, por exemplo:
 
    ```powershell
-   git tag v1.0.0
-   git push origin v1.0.0
+   $version = (Get-Content VERSION -Raw).Trim()
+   git tag -a "v$version" -m "Release v$version"
+   git push origin "v$version"
    ```
 
 O workflow gera o instalador e o arquivo `.sha256` e os publica na release. O repositório precisa estar público para que o aplicativo instalado possa consultar e baixar as releases sem credenciais.

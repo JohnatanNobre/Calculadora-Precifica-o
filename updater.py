@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,14 @@ MAX_CHECKSUM_SIZE = 1024
 
 class UpdateError(RuntimeError):
     pass
+
+
+def _create_ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+    except ImportError:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 @dataclass(frozen=True)
@@ -73,7 +82,11 @@ def _request_bytes(url: str, max_size: int) -> bytes:
         },
     )
     try:
-        with urlopen(request, timeout=20) as response:
+        with urlopen(
+            request,
+            timeout=20,
+            context=_create_ssl_context(),
+        ) as response:
             content = response.read(max_size + 1)
     except (OSError, URLError, TimeoutError) as error:
         raise UpdateError(f"Não foi possível acessar {url}: {error}") from error
@@ -167,7 +180,11 @@ def download_update(release: UpdateRelease) -> Path:
         downloaded_size = 0
         try:
             with os.fdopen(file_descriptor, "wb") as installer_file:
-                with urlopen(request, timeout=30) as response:
+                with urlopen(
+                    request,
+                    timeout=30,
+                    context=_create_ssl_context(),
+                ) as response:
                     while chunk := response.read(1024 * 1024):
                         downloaded_size += len(chunk)
                         if downloaded_size > release.installer_size:
