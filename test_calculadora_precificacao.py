@@ -21,15 +21,18 @@ from calculadora_precificacao import (
     calculate_total_expenses,
     calculate_sales_profit_report,
     client_purchase_history,
+    client_display_order,
     client_record_from_dict,
     client_record_to_dict,
     create_client_record,
     create_sale_record,
     delete_sale_record,
     find_budget_by_name,
+    expense_display_order,
     format_currency,
     format_piece_dimensions,
     format_quantity,
+    _next_table_item,
     normalize_piece_dimensions,
     filament_display_order,
     parse_decimal,
@@ -99,6 +102,37 @@ class ClientRecordTests(unittest.TestCase):
             with self.subTest(values=values):
                 with self.assertRaises(ValueError):
                     create_client_record(*values)
+
+
+class TableNavigationTests(unittest.TestCase):
+    def test_moves_to_adjacent_visible_row_and_stops_at_boundaries(self) -> None:
+        rows = ["a", "b", "c"]
+
+        self.assertEqual(_next_table_item(rows, None, 1), "a")
+        self.assertEqual(_next_table_item(rows, None, -1), "c")
+        self.assertEqual(_next_table_item(rows, "a", 1), "b")
+        self.assertEqual(_next_table_item(rows, "c", 1), "c")
+        self.assertEqual(_next_table_item(rows, "a", -1), "a")
+        self.assertIsNone(_next_table_item([], None, 1))
+
+
+class TableDisplayOrderTests(unittest.TestCase):
+    def test_sorts_clients_and_expenses_alphabetically(self) -> None:
+        clients = [
+            Client("Zebra", "", "", ""),
+            Client("Ágata", "", "", ""),
+            Client("Beta", "", "", ""),
+            Client("abacaxi", "", "", ""),
+        ]
+        expenses = [
+            ExpenseItem("Zebra", Decimal(1), 1, 1),
+            ExpenseItem("Água", Decimal(1), 1, 1),
+            ExpenseItem("Beta", Decimal(1), 1, 1),
+            ExpenseItem("abacaxi", Decimal(1), 1, 1),
+        ]
+
+        self.assertEqual(client_display_order(clients), [3, 1, 2, 0])
+        self.assertEqual(expense_display_order(expenses), [3, 1, 2, 0])
 
 
 class ExpenseTotalTests(unittest.TestCase):
@@ -175,7 +209,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -192,6 +225,7 @@ class CalculatePricingTests(unittest.TestCase):
         self.assertEqual(result.tax_cost, Decimal("4.675"))
         self.assertEqual(result.total_cost, Decimal("51.425"))
         self.assertEqual(result.cost_per_piece, Decimal("10.285"))
+        self.assertEqual(result.total_profit, result.profit_per_piece * 5)
 
     def test_accepts_brazilian_decimal_format(self) -> None:
         self.assertEqual(parse_decimal("1.234,56", "valor"), Decimal("1234.56"))
@@ -209,7 +243,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -229,6 +262,43 @@ class CalculatePricingTests(unittest.TestCase):
 
         self.assertEqual(restored, budget)
 
+    def test_reads_legacy_sold_quantity_as_all_pieces_for_total_profit(self) -> None:
+        inputs = PricingInputs(
+            filament_price_per_kg=Decimal("100"),
+            energy_cost_per_hour=Decimal("2"),
+            filament_grams=Decimal("250"),
+            quantity=5,
+            sale_price_per_piece=Decimal("20"),
+            hours=2,
+            minutes=30,
+            extra_cost=Decimal("10"),
+            tax_percent=Decimal("10"),
+        )
+        budget = SavedBudget(
+            "Vaso",
+            calculate_pricing(inputs),
+            sale_price_per_piece=inputs.sale_price_per_piece,
+            quantity=inputs.quantity,
+            pricing_inputs=inputs,
+        )
+        stored_budget = saved_budget_to_dict(budget)
+        pricing_data = stored_budget["pricing_inputs"]
+        result_data = stored_budget["result"]
+        self.assertIsInstance(pricing_data, dict)
+        self.assertIsInstance(result_data, dict)
+        pricing_data["quantity_sold"] = 2
+        result_data["total_profit"] = str(
+            calculate_pricing(inputs).profit_per_piece * 2
+        )
+
+        restored = saved_budget_from_dict(stored_budget)
+
+        self.assertEqual(
+            restored.result.total_profit,
+            restored.result.profit_per_piece * inputs.quantity,
+        )
+        self.assertNotIn("quantity_sold", saved_budget_to_dict(restored)["pricing_inputs"])
+
     def test_round_trips_sale_price_and_piece_quantity(self) -> None:
         inputs = PricingInputs(
             filament_price_per_kg=Decimal("100"),
@@ -236,7 +306,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -262,7 +331,6 @@ class CalculatePricingTests(unittest.TestCase):
                 filament_grams=Decimal("250"),
                 quantity=5,
                 sale_price_per_piece=Decimal("20"),
-                quantity_sold=5,
                 hours=2,
                 minutes=30,
                 extra_cost=Decimal("10"),
@@ -283,7 +351,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -305,7 +372,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -348,7 +414,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -373,7 +438,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -443,7 +507,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -473,7 +536,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=2,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=2,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -496,7 +558,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -529,7 +590,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -551,7 +611,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=5,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=5,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),
@@ -575,7 +634,6 @@ class CalculatePricingTests(unittest.TestCase):
             filament_grams=Decimal("10"),
             quantity=0,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=0,
             hours=0,
             minutes=0,
             extra_cost=Decimal("0"),
@@ -696,7 +754,6 @@ class SalesProfitReportTests(unittest.TestCase):
                 filament_grams=Decimal("100"),
                 quantity=1,
                 sale_price_per_piece=Decimal("20"),
-                quantity_sold=1,
                 hours=1,
                 minutes=0,
                 extra_cost=Decimal(0),
@@ -742,7 +799,6 @@ class SalesProfitReportTests(unittest.TestCase):
                 filament_grams=Decimal("100"),
                 quantity=1,
                 sale_price_per_piece=Decimal("20"),
-                quantity_sold=1,
                 hours=1,
                 minutes=0,
                 extra_cost=Decimal(0),
@@ -776,7 +832,6 @@ class SalesProfitReportTests(unittest.TestCase):
             filament_grams=Decimal("250"),
             quantity=1,
             sale_price_per_piece=Decimal("20"),
-            quantity_sold=1,
             hours=2,
             minutes=30,
             extra_cost=Decimal("10"),

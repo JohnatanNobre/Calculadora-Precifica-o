@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import textwrap
+import unicodedata
 import uuid
 import webbrowser
 from dataclasses import asdict, dataclass, field, replace
@@ -20,6 +21,7 @@ from io import BytesIO
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 from tkinter import ttk
+from typing import TypeVar
 
 from updater import UpdateError, UpdateRelease, download_update, find_update
 
@@ -49,6 +51,7 @@ BORDER = "#26384b"
 ENTRY_BG = "#ffffff"
 ENTRY_FG = "#111111"
 ADD_FILAMENT_BRAND_OPTION = "Adicionar nova marca..."
+TableItem = TypeVar("TableItem", int, str)
 
 
 def _resource_path(filename: str) -> Path:
@@ -65,6 +68,29 @@ def _matches_selected_filters(
     return all(values[column] in selected for column, selected in filters.items())
 
 
+def _next_table_item(
+    items: list[TableItem],
+    selected_item: TableItem | None,
+    direction: int,
+) -> TableItem | None:
+    if not items:
+        return None
+    if selected_item not in items:
+        return items[0] if direction > 0 else items[-1]
+    current_index = items.index(selected_item)
+    next_index = max(0, min(len(items) - 1, current_index + direction))
+    return items[next_index]
+
+
+def _alphabetical_sort_key(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    return "".join(
+        character
+        for character in normalized
+        if not unicodedata.combining(character)
+    )
+
+
 @dataclass(frozen=True)
 class PricingInputs:
     filament_price_per_kg: Decimal
@@ -72,7 +98,6 @@ class PricingInputs:
     filament_grams: Decimal
     quantity: int
     sale_price_per_piece: Decimal
-    quantity_sold: int
     hours: int
     minutes: int
     extra_cost: Decimal
@@ -388,7 +413,15 @@ def pricing_inputs_from_dict(data: object) -> PricingInputs | None:
     except InvalidOperation as error:
         raise ValueError("Dados de precificação do orçamento inválidos.") from error
 
-    integer_fields = ("quantity", "quantity_sold", "hours", "minutes")
+    legacy_quantity_sold = data.get("quantity_sold")
+    if "quantity_sold" in data and (
+        not isinstance(legacy_quantity_sold, int)
+        or isinstance(legacy_quantity_sold, bool)
+        or legacy_quantity_sold < 0
+    ):
+        raise ValueError("Dados de precificação do orçamento inválidos.")
+
+    integer_fields = ("quantity", "hours", "minutes")
     integer_values: dict[str, int] = {}
     for key in integer_fields:
         value = data.get(key)
@@ -444,6 +477,15 @@ def saved_budget_from_dict(data: object) -> SavedBudget:
     if dimensions_value is not None and not isinstance(dimensions_value, str):
         raise ValueError("Medidas da peça inválidas.")
     dimensions = dimensions_value.strip() if isinstance(dimensions_value, str) else None
+    pricing_inputs = pricing_inputs_from_dict(data.get("pricing_inputs"))
+    if pricing_inputs is not None:
+        result = replace(
+            result,
+            total_profit=(
+                result.profit_per_piece * Decimal(pricing_inputs.quantity)
+            ),
+        )
+
     return SavedBudget(
         piece_name=data["piece_name"],
         result=result,
@@ -451,7 +493,7 @@ def saved_budget_from_dict(data: object) -> SavedBudget:
         sale_price_per_piece=sale_price_per_piece,
         quantity=quantity_value,
         budget_id=budget_id,
-        pricing_inputs=pricing_inputs_from_dict(data.get("pricing_inputs")),
+        pricing_inputs=pricing_inputs,
         dimensions=dimensions or None,
     )
 
@@ -1200,6 +1242,20 @@ def filament_display_order(filaments: list[Filament]) -> list[int]:
     )
 
 
+def client_display_order(clients: list[Client]) -> list[int]:
+    return sorted(
+        range(len(clients)),
+        key=lambda index: _alphabetical_sort_key(clients[index].full_name),
+    )
+
+
+def expense_display_order(items: list[ExpenseItem]) -> list[int]:
+    return sorted(
+        range(len(items)),
+        key=lambda index: _alphabetical_sort_key(items[index].product_name),
+    )
+
+
 FILAMENT_COLOR_NAMES = {
     "água": "#00ffff",
     "amarelo": "#ffff00",
@@ -1286,8 +1342,6 @@ def calculate_pricing(values: PricingInputs) -> PricingResult:
         raise ValueError("Os valores não podem ser negativos.")
     if values.quantity < 1:
         raise ValueError("A quantidade de peças deve ser pelo menos 1.")
-    if values.quantity_sold < 0:
-        raise ValueError("A quantidade vendida não pode ser negativa.")
     if values.hours < 0 or not 0 <= values.minutes <= 59:
         raise ValueError("Informe um tempo válido em horas e minutos.")
 
@@ -1321,7 +1375,7 @@ def calculate_pricing(values: PricingInputs) -> PricingResult:
         total_cost=total_cost,
         cost_per_piece=cost_per_piece,
         profit_per_piece=profit_per_piece,
-        total_profit=profit_per_piece * Decimal(values.quantity_sold),
+        total_profit=profit_per_piece * Decimal(values.quantity),
     )
 
 
@@ -1509,14 +1563,19 @@ class PricingApp:
         self.pricing_cost_settings = self._load_pricing_cost_settings()
         self.selected_budget_index: int | None = None
         self.selected_sale_index: int | None = None
+        self.visible_sales_indexes: list[int] = []
+        self.sales_table_refresh_after_id: str | None = None
         self.budget_column_filters: dict[int, set[str]] = {}
         self.sales_column_filters: dict[int, set[str]] = {}
         self.client_column_filters: dict[int, set[str]] = {}
         self.filament_column_filters: dict[int, set[str]] = {}
         self.table_scroll_canvases: list[tk.Canvas] = []
+        self.filament_table_header: tk.Frame
         self.budget_table_canvas: tk.Canvas
+        self.budget_table_header: tk.Frame
         self.budget_table_body: tk.Frame
         self.expense_table_canvas: tk.Canvas
+        self.expense_table_header: tk.Frame
         self.expense_table_body: tk.Frame
         self.expense_table_window: int
         self.expense_total_label: ttk.Label
@@ -1553,8 +1612,19 @@ class PricingApp:
         style.configure("Muted.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 10))
         style.configure("BrandSubtitle.TLabel", background=BG, foreground=MUTED, font=("Segoe UI", 8))
         style.configure("CardTitle.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 14))
+        style.configure("PricingCardTitle.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 15))
         style.configure("Field.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI Semibold", 11))
         style.configure("FieldHint.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("CompactField.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI Semibold", 9))
+        style.configure("CompactFieldHint.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 8))
+        style.configure("CompactSection.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 10))
+        style.configure("CompactBreakdown.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("CompactValue.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 10))
+        style.configure("PricingField.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI Semibold", 10))
+        style.configure("PricingFieldHint.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 9))
+        style.configure("PricingSection.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 11))
+        style.configure("PricingBreakdown.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 10))
+        style.configure("PricingValue.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 11))
         style.configure("Value.TLabel", background=SURFACE, foreground=TEXT, font=("Segoe UI Semibold", 11))
         style.configure("Breakdown.TLabel", background=SURFACE, foreground=MUTED, font=("Segoe UI", 10))
         style.configure(
@@ -1579,6 +1649,19 @@ class PricingApp:
             padding=(16, 9),
             borderwidth=0,
         )
+        style.configure(
+            "PricingPrimary.TButton",
+            background=ACCENT,
+            foreground=BG,
+            font=("Segoe UI Semibold", 11),
+            padding=(16, 9),
+            borderwidth=0,
+        )
+        style.map(
+            "PricingPrimary.TButton",
+            background=[("active", "#8acbff"), ("pressed", "#4c9fea")],
+            foreground=[("disabled", MUTED)],
+        )
         style.map(
             "Primary.TButton",
             background=[("active", "#8acbff"), ("pressed", "#4c9fea")],
@@ -1592,6 +1675,15 @@ class PricingApp:
             padding=(14, 9),
             borderwidth=0,
         )
+        style.configure(
+            "PricingSecondary.TButton",
+            background=SURFACE_LIGHT,
+            foreground=TEXT,
+            font=("Segoe UI Semibold", 11),
+            padding=(14, 9),
+            borderwidth=0,
+        )
+        style.map("PricingSecondary.TButton", background=[("active", "#1c3046")])
         style.map("Secondary.TButton", background=[("active", "#1c3046")])
         style.configure(
             "TNotebook",
@@ -1602,13 +1694,15 @@ class PricingApp:
             "TNotebook.Tab",
             background=SURFACE,
             foreground=MUTED,
-            padding=(14, 8),
-            font=("Segoe UI Semibold", 10),
+            padding=(10, 6),
+            font=("Segoe UI Semibold", 9),
         )
         style.map(
             "TNotebook.Tab",
             background=[("selected", SURFACE_LIGHT), ("active", "#1c3046")],
             foreground=[("selected", TEXT)],
+            padding=[("selected", (16, 10))],
+            font=[("selected", ("Segoe UI Semibold", 11))],
         )
 
     def _enable_table_mouse_wheel(self) -> None:
@@ -1652,6 +1746,89 @@ class PricingApp:
         self.root.bind_all("<MouseWheel>", on_mouse_wheel, add="+")
         self.root.bind_all("<Button-4>", on_mouse_wheel_linux_up, add="+")
         self.root.bind_all("<Button-5>", on_mouse_wheel_linux_down, add="+")
+
+    def _bind_table_keyboard_navigation(
+        self,
+        canvas: tk.Canvas,
+        body: tk.Frame,
+        get_items: Callable[[], list[TableItem]],
+        get_selected_item: Callable[[], TableItem | None],
+        select_item: Callable[[TableItem], None],
+        first_data_row: int = 0,
+    ) -> None:
+        canvas.configure(takefocus=True)
+        canvas.bind(
+            "<Up>",
+            lambda _event: self._navigate_table_selection(
+                canvas,
+                body,
+                get_items,
+                get_selected_item,
+                select_item,
+                -1,
+                first_data_row,
+            ),
+            add="+",
+        )
+        canvas.bind(
+            "<Down>",
+            lambda _event: self._navigate_table_selection(
+                canvas,
+                body,
+                get_items,
+                get_selected_item,
+                select_item,
+                1,
+                first_data_row,
+            ),
+            add="+",
+        )
+
+    def _navigate_table_selection(
+        self,
+        canvas: tk.Canvas,
+        body: tk.Frame,
+        get_items: Callable[[], list[TableItem]],
+        get_selected_item: Callable[[], TableItem | None],
+        select_item: Callable[[TableItem], None],
+        direction: int,
+        first_data_row: int,
+    ) -> str:
+        items = get_items()
+        next_item = _next_table_item(items, get_selected_item(), direction)
+        if next_item is None:
+            return "break"
+
+        select_item(next_item)
+        canvas.update_idletasks()
+        region = canvas.bbox("all")
+        row_bounds = body.grid_bbox(
+            0,
+            first_data_row + items.index(next_item),
+        )
+        if region is not None and row_bounds[3] > 0:
+            _x, row_y, _width, row_height = row_bounds
+            visible_top = canvas.canvasy(0)
+            visible_bottom = canvas.canvasy(canvas.winfo_height())
+            region_height = max(1, region[3] - region[1])
+            if row_y < visible_top:
+                canvas.yview_moveto(
+                    max(0, (row_y - region[1]) / region_height)
+                )
+            elif row_y + row_height > visible_bottom:
+                canvas.yview_moveto(
+                    max(
+                        0,
+                        (
+                            row_y
+                            + row_height
+                            - canvas.winfo_height()
+                            - region[1]
+                        )
+                        / region_height,
+                    )
+                )
+        return "break"
 
     @staticmethod
     def _scroll_table_if_overflow(canvas: tk.Canvas, units: int) -> None:
@@ -1890,14 +2067,53 @@ class PricingApp:
         self.notebook.add(self.pricing_tab, text="  Precificação  ")
         self.notebook.add(self.budgets_tab, text="  Orçamentos Salvos  ")
 
-        self.pricing_tab.columnconfigure(0, weight=6, uniform="columns")
-        self.pricing_tab.columnconfigure(1, weight=5, uniform="columns")
+        self.pricing_tab.columnconfigure(0, weight=1)
         self.pricing_tab.rowconfigure(0, weight=1)
+        pricing_view = ttk.Frame(self.pricing_tab)
+        pricing_view.grid(row=0, column=0, sticky="nsew")
+        pricing_view.columnconfigure(0, weight=1)
+        pricing_view.rowconfigure(0, weight=1)
+        self.pricing_canvas = tk.Canvas(
+            pricing_view,
+            bg=BG,
+            highlightthickness=0,
+            yscrollincrement=18,
+        )
+        self.pricing_canvas.grid(row=0, column=0, sticky="nsew")
+        self.pricing_scrollbar = ttk.Scrollbar(
+            pricing_view,
+            orient="vertical",
+            command=self.pricing_canvas.yview,
+        )
+        self.pricing_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.pricing_canvas.configure(
+            yscrollcommand=lambda first, last: self._update_scrollbar_visibility(
+                self.pricing_scrollbar,
+                first,
+                last,
+            )
+        )
+        self.pricing_content = ttk.Frame(self.pricing_canvas)
+        self.pricing_content.columnconfigure(0, weight=6, uniform="pricing_columns")
+        self.pricing_content.columnconfigure(1, weight=5, uniform="pricing_columns")
+        self.pricing_content.rowconfigure(0, weight=1)
+        self.pricing_content_window = self.pricing_canvas.create_window(
+            (0, 0),
+            window=self.pricing_content,
+            anchor="nw",
+        )
+        self.pricing_content.bind(
+            "<Configure>",
+            lambda _event: self.pricing_canvas.configure(
+                scrollregion=self.pricing_canvas.bbox("all")
+            ),
+        )
+        self.pricing_canvas.bind("<Configure>", self._resize_pricing_content)
 
-        input_card = ttk.Frame(self.pricing_tab, style="Card.TFrame", padding=16)
-        input_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        results_card = ttk.Frame(self.pricing_tab, style="Card.TFrame", padding=16)
-        results_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        input_card = ttk.Frame(self.pricing_content, style="Card.TFrame", padding=8)
+        input_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        results_card = ttk.Frame(self.pricing_content, style="Card.TFrame", padding=8)
+        results_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
         self._build_inputs(input_card)
         self._build_results(results_card)
@@ -1915,13 +2131,79 @@ class PricingApp:
         self._build_expenses_tab(expenses_tab)
 
         self.table_scroll_canvases = [
+            self.pricing_canvas,
             self.filament_table_canvas,
             self.budget_table_canvas,
-            self.sales_table_canvas,
             self.clients_table_canvas,
             self.expense_table_canvas,
         ]
         self._enable_table_mouse_wheel()
+        self._bind_table_keyboard_navigation(
+            self.filament_table_canvas,
+            self.filament_table_body,
+            lambda: [
+                index
+                for index in filament_display_order(self.filaments)
+                if self.filaments[index].active
+                and _matches_selected_filters(
+                    self._filament_table_values(self.filaments[index]),
+                    self.filament_column_filters,
+                )
+            ],
+            lambda: self.selected_filament_index,
+            self._select_filament_index,
+            first_data_row=0,
+        )
+        self._bind_table_keyboard_navigation(
+            self.budget_table_canvas,
+            self.budget_table_body,
+            lambda: [
+                index
+                for index in budget_display_order(self.saved_budgets)
+                if _matches_selected_filters(
+                    self._budget_table_values(self.saved_budgets[index]),
+                    self.budget_column_filters,
+                )
+            ],
+            lambda: self.selected_budget_index,
+            self._select_budget_index,
+            first_data_row=0,
+        )
+        self._bind_table_keyboard_navigation(
+            self.sales_table_canvas,
+            self.sales_table_body,
+            lambda: self.visible_sales_indexes,
+            lambda: self.selected_sale_index,
+            self._select_sale,
+        )
+        self._bind_table_keyboard_navigation(
+            self.clients_table_canvas,
+            self.clients_table_body,
+            lambda: [
+                self.clients[index].client_id
+                for index in client_display_order(self.clients)
+                if _matches_selected_filters(
+                    self._client_table_values(self.clients[index]),
+                    self.client_column_filters,
+                )
+            ],
+            lambda: self.selected_client_id,
+            self._select_client_row,
+        )
+        self._bind_table_keyboard_navigation(
+            self.expense_table_canvas,
+            self.expense_table_body,
+            lambda: expense_display_order(self.expense_items),
+            lambda: self.selected_expense_index,
+            self._select_expense_row,
+        )
+
+    def _resize_pricing_content(self, event: tk.Event) -> None:
+        self.pricing_canvas.itemconfigure(
+            self.pricing_content_window,
+            width=event.width,
+            height=max(event.height, self.pricing_content.winfo_reqheight()),
+        )
 
     def _build_filament_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(0, weight=1)
@@ -1994,7 +2276,9 @@ class PricingApp:
         table_frame = tk.Frame(list_card, bg=SURFACE)
         table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
-        table_frame.rowconfigure(0, weight=1)
+        table_frame.rowconfigure(1, weight=1)
+        self.filament_table_header = tk.Frame(table_frame, bg="#ffffff")
+        self.filament_table_header.grid(row=0, column=0, sticky="ew")
 
         self.filament_table_canvas = tk.Canvas(
             table_frame,
@@ -2002,7 +2286,7 @@ class PricingApp:
             highlightthickness=0,
             borderwidth=0,
         )
-        self.filament_table_canvas.grid(row=0, column=0, sticky="nsew")
+        self.filament_table_canvas.grid(row=1, column=0, sticky="nsew")
         self.filament_table_body = tk.Frame(self.filament_table_canvas, bg="#ffffff")
         self.filament_table_window = self.filament_table_canvas.create_window(
             (0, 0), window=self.filament_table_body, anchor="nw"
@@ -2015,16 +2299,15 @@ class PricingApp:
         )
         self.filament_table_canvas.bind(
             "<Configure>",
-            lambda event: self.filament_table_canvas.itemconfigure(
-                self.filament_table_window, width=event.width
-            ),
+            self._resize_filament_table_canvas,
         )
-        self.filament_table_body.grid_columnconfigure(0, weight=2, minsize=160)
-        self.filament_table_body.grid_columnconfigure(1, weight=2, minsize=160)
-        self.filament_table_body.grid_columnconfigure(2, weight=1, minsize=100)
+        for parent in (self.filament_table_header, self.filament_table_body):
+            parent.grid_columnconfigure(0, weight=2, minsize=160)
+            parent.grid_columnconfigure(1, weight=2, minsize=160)
+            parent.grid_columnconfigure(2, weight=1, minsize=100)
         for column, heading in enumerate(("Cor", "Marca", "Quantidade")):
             self._create_table_filter_header(
-                self.filament_table_body,
+                self.filament_table_header,
                 column=column,
                 heading=heading,
                 anchor="w" if column < 2 else "center",
@@ -2041,7 +2324,7 @@ class PricingApp:
             orient="vertical",
             command=self.filament_table_canvas.yview,
         )
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        scrollbar.grid(row=1, column=1, sticky="ns")
         self.filament_table_canvas.configure(yscrollcommand=scrollbar.set)
         self.filaments_empty_label = ttk.Label(
             self.filament_table_canvas,
@@ -2072,7 +2355,7 @@ class PricingApp:
     def _build_budgets_tab(self, tab: ttk.Frame) -> None:
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(1, weight=1)
-        tab.rowconfigure(3, weight=2)
+        tab.rowconfigure(3, weight=3, minsize=250)
         title_bar = ttk.Frame(tab)
         title_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
         ttk.Label(title_bar, text="Orçamentos salvos", style="CardTitle.TLabel").pack(
@@ -2120,14 +2403,16 @@ class PricingApp:
         list_card = ttk.Frame(tab, style="Card.TFrame", padding=12)
         list_card.grid(row=1, column=0, sticky="nsew", padx=8)
         list_card.columnconfigure(0, weight=1)
-        list_card.rowconfigure(0, weight=1)
+        list_card.rowconfigure(1, weight=1, minsize=33)
+        self.budget_table_header = tk.Frame(list_card, bg=ENTRY_BG)
+        self.budget_table_header.grid(row=0, column=0, sticky="ew")
         self.budget_table_canvas = tk.Canvas(
             list_card,
             bg=ENTRY_BG,
             highlightthickness=0,
             borderwidth=0,
         )
-        self.budget_table_canvas.grid(row=0, column=0, sticky="nsew")
+        self.budget_table_canvas.grid(row=1, column=0, sticky="nsew")
         self.budget_table_body = tk.Frame(
             self.budget_table_canvas,
             bg=ENTRY_BG,
@@ -2138,10 +2423,11 @@ class PricingApp:
             window=self.budget_table_body,
             anchor="nw",
         )
-        self.budget_table_body.grid_columnconfigure(0, weight=3, minsize=220)
-        self.budget_table_body.grid_columnconfigure(1, weight=2, minsize=130)
-        self.budget_table_body.grid_columnconfigure(2, weight=2, minsize=190)
-        self.budget_table_body.grid_columnconfigure(3, weight=1, minsize=120)
+        for parent in (self.budget_table_header, self.budget_table_body):
+            parent.grid_columnconfigure(0, weight=3, minsize=220)
+            parent.grid_columnconfigure(1, weight=2, minsize=130)
+            parent.grid_columnconfigure(2, weight=2, minsize=190)
+            parent.grid_columnconfigure(3, weight=1, minsize=120)
         for column, heading in enumerate(
             (
                 "Nome da peça",
@@ -2151,7 +2437,7 @@ class PricingApp:
             )
         ):
             self._create_table_filter_header(
-                self.budget_table_body,
+                self.budget_table_header,
                 column=column,
                 heading=heading,
                 anchor="w" if column == 0 else "center",
@@ -2177,10 +2463,7 @@ class PricingApp:
         )
         self.budget_table_canvas.bind(
             "<Configure>",
-            lambda event: self.budget_table_canvas.itemconfigure(
-                self.budget_table_window,
-                width=max(event.width, 600),
-            ),
+            self._resize_budget_table_canvas,
         )
         self.root.bind_all(
             "<Button-1>",
@@ -2188,7 +2471,7 @@ class PricingApp:
             add="+",
         )
         budget_actions = ttk.Frame(list_card, style="Card.TFrame")
-        budget_actions.grid(row=1, column=0, sticky="e", pady=(8, 0))
+        budget_actions.grid(row=2, column=0, sticky="e", pady=(8, 0))
         self.export_budgets_button = ttk.Button(
             budget_actions,
             text="Exportar PDF",
@@ -2222,15 +2505,13 @@ class PricingApp:
         )
         self.register_sale_button.pack(side="left")
         scrollbar = ttk.Scrollbar(list_card, orient="vertical", command=self.budget_table_canvas.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        scrollbar.grid(row=1, column=1, sticky="ns")
         self.budget_table_canvas.configure(yscrollcommand=scrollbar.set)
 
         detail_card = ttk.Frame(tab, style="Card.TFrame", padding=12)
         detail_card.grid(row=3, column=0, sticky="nsew", padx=8, pady=(8, 8))
         detail_card.columnconfigure(0, weight=1)
-        ttk.Label(detail_card, text="Resumo completo", style="CardTitle.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 6)
-        )
+        detail_card.rowconfigure(0, weight=1)
         self.empty_budget_details_label = ttk.Label(
             detail_card,
             text="Selecione um orçamento para ver os detalhes.",
@@ -2239,10 +2520,17 @@ class PricingApp:
             justify="center",
         )
         self.empty_budget_details_label.grid(
-            row=1, column=0, sticky="nsew", padx=8, pady=8
+            row=0,
+            column=0,
+            sticky="nsew",
+            padx=8,
+            pady=8,
         )
-        self.budget_summary_content = ttk.Frame(detail_card, style="Card.TFrame")
-        self.budget_summary_content.grid(row=1, column=0, sticky="nsew")
+        self.budget_summary_content = ttk.Frame(
+            detail_card,
+            style="Card.TFrame",
+        )
+        self.budget_summary_content.grid(row=0, column=0, sticky="nsew")
         self.budget_summary_content.columnconfigure(0, weight=1)
         self.budget_summary_content.grid_remove()
 
@@ -2275,15 +2563,9 @@ class PricingApp:
                     12,
                 )
             )
-        ttk.Label(
-            self.budget_summary_content,
-            text="Composição dos custos",
-            style="Field.TLabel",
-        ).grid(row=2, column=0, sticky="w", pady=(8, 4))
-
         cost_grid = ttk.Frame(self.budget_summary_content, style="Card.TFrame")
-        cost_grid.grid(row=3, column=0, sticky="ew")
-        cost_grid.grid_columnconfigure((0, 1), weight=1, uniform="budget_costs")
+        cost_grid.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        cost_grid.grid_columnconfigure((0, 1, 2), weight=1, uniform="budget_costs")
         for index, title in enumerate(
             (
                 "Filamento",
@@ -2295,12 +2577,12 @@ class PricingApp:
                 "Taxa",
             )
         ):
-            row, column = divmod(index, 2)
+            row, column = divmod(index, 3)
             cell = tk.Frame(
                 cost_grid,
                 bg=SURFACE_LIGHT,
-                padx=8,
-                pady=5,
+                padx=5,
+                pady=3,
                 highlightthickness=1,
                 highlightbackground=BORDER,
             )
@@ -2308,29 +2590,29 @@ class PricingApp:
                 row=row,
                 column=column,
                 sticky="ew",
-                padx=(0, 4) if column == 0 else (4, 0),
-                pady=2,
+                padx=(0, 2) if column == 0 else (2, 0),
+                pady=1,
             )
             cell.grid_columnconfigure(0, weight=1)
-            tk.Label(
+            title_label = tk.Label(
                 cell,
                 text=title,
                 bg=SURFACE_LIGHT,
                 fg=MUTED,
-                font=("Segoe UI", 9),
+                font=("Segoe UI", 8),
                 anchor="w",
-            ).grid(row=0, column=0, sticky="ew")
+            )
+            title_label.grid(row=0, column=0, sticky="ew")
             value_label = tk.Label(
                 cell,
                 text="",
                 bg=SURFACE_LIGHT,
                 fg=TEXT,
-                font=("Segoe UI Semibold", 10),
+                font=("Segoe UI Semibold", 9),
                 anchor="e",
             )
-            value_label.grid(row=0, column=1, sticky="e", padx=(8, 0))
+            value_label.grid(row=0, column=1, sticky="e", padx=(6, 0))
             self.budget_cost_value_labels.append(value_label)
-        detail_card.rowconfigure(1, weight=1)
         self._refresh_saved_budgets()
 
     def _build_sales_tab(self, tab: ttk.Frame) -> None:
@@ -2364,13 +2646,13 @@ class PricingApp:
         )
         for column_index, (heading, weight, anchor) in enumerate(
             (
-                ("Data e hora", 145, "w"),
+                ("Data/hora", 145, "w"),
                 ("Peça", 180, "w"),
                 ("Cliente", 180, "w"),
-                ("Peças vendidas", 105, "e"),
-                ("Valor por unidade", 140, "e"),
-                ("Total da venda", 135, "e"),
-                ("Estoque restante", 125, "e"),
+                ("Qtd. vendida", 105, "e"),
+                ("R$/unid.", 140, "e"),
+                ("Total venda", 135, "e"),
+                ("Estoque", 125, "e"),
             )
         ):
             self.sales_table_header.grid_columnconfigure(
@@ -2383,7 +2665,7 @@ class PricingApp:
                 weight=weight,
                 minsize=80,
             )
-            self._create_table_filter_header(
+            header_cell = self._create_table_filter_header(
                 self.sales_table_header,
                 column=column_index,
                 heading=heading,
@@ -2395,6 +2677,11 @@ class PricingApp:
                 filters=self.sales_column_filters,
                 refresh=self._refresh_sales_table,
             )
+            header_cell.configure(
+                font=("Segoe UI Semibold", 8),
+                padx=3,
+                pady=4,
+            )
         self.sales_table_body.bind(
             "<Configure>",
             lambda _event: self.sales_table_canvas.configure(
@@ -2403,26 +2690,19 @@ class PricingApp:
         )
         self.sales_table_canvas.bind(
             "<Configure>",
-            lambda event: self.sales_table_canvas.itemconfigure(
-                self.sales_table_window,
-                width=event.width,
-            ),
-        )
-        scrollbar = ttk.Scrollbar(
-            sales_card,
-            orient="vertical",
-            command=self.sales_table_canvas.yview,
-        )
-        scrollbar.grid(row=1, column=1, sticky="ns")
-        self.sales_table_canvas.configure(
-            yscrollcommand=lambda first, last: self._update_scrollbar_visibility(
-                scrollbar,
-                first,
-                last,
-            )
+            self._resize_sales_table_canvas,
         )
         sales_actions = ttk.Frame(sales_card, style="Card.TFrame")
-        sales_actions.grid(row=2, column=0, sticky="e", pady=(8, 0))
+        sales_actions.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self.sales_count_label = tk.Label(
+            sales_actions,
+            text="",
+            bg=SURFACE,
+            fg=MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.sales_count_label.pack(side="left", fill="x", expand=True)
         self.delete_sale_button = ttk.Button(
             sales_actions,
             text="Excluir venda selecionada",
@@ -2729,14 +3009,16 @@ class PricingApp:
         table_frame = ttk.Frame(list_card, style="Card.TFrame")
         table_frame.grid(row=1, column=0, sticky="nsew")
         table_frame.columnconfigure(0, weight=1)
-        table_frame.rowconfigure(0, weight=1)
+        table_frame.rowconfigure(1, weight=1)
+        self.expense_table_header = tk.Frame(table_frame, bg=ENTRY_BG)
+        self.expense_table_header.grid(row=0, column=0, sticky="ew")
         self.expense_table_canvas = tk.Canvas(
             table_frame,
             bg=ENTRY_BG,
             highlightthickness=0,
             borderwidth=0,
         )
-        self.expense_table_canvas.grid(row=0, column=0, sticky="nsew")
+        self.expense_table_canvas.grid(row=1, column=0, sticky="nsew")
         self.expense_table_body = tk.Frame(
             self.expense_table_canvas,
             bg=ENTRY_BG,
@@ -2754,13 +3036,14 @@ class PricingApp:
                 ("Quantidade", 1, 170),
             )
         ):
-            self.expense_table_body.grid_columnconfigure(
-                column,
-                weight=weight,
-                minsize=minsize,
-            )
+            for parent in (self.expense_table_header, self.expense_table_body):
+                parent.grid_columnconfigure(
+                    column,
+                    weight=weight,
+                    minsize=minsize,
+                )
             tk.Label(
-                self.expense_table_body,
+                self.expense_table_header,
                 text=heading,
                 bg=ACCENT_DARK,
                 fg=TEXT,
@@ -2779,17 +3062,14 @@ class PricingApp:
         )
         self.expense_table_canvas.bind(
             "<Configure>",
-            lambda event: self.expense_table_canvas.itemconfigure(
-                self.expense_table_window,
-                width=event.width,
-            ),
+            self._resize_expense_table_canvas,
         )
         scrollbar = ttk.Scrollbar(
             table_frame,
             orient="vertical",
             command=self.expense_table_canvas.yview,
         )
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        scrollbar.grid(row=1, column=1, sticky="ns")
         self.expense_table_canvas.configure(yscrollcommand=scrollbar.set)
         table_actions = ttk.Frame(list_card, style="Card.TFrame")
         table_actions.grid(row=2, column=0, sticky="ew", pady=(8, 0))
@@ -3011,8 +3291,7 @@ class PricingApp:
             )
         )
         for widget in self.expense_table_body.grid_slaves():
-            if int(widget.grid_info()["row"]) > 0:
-                widget.destroy()
+            widget.destroy()
         if self.selected_expense_index is not None and not (
             0 <= self.selected_expense_index < len(self.expense_items)
         ):
@@ -3026,10 +3305,13 @@ class PricingApp:
         self.edit_expense_button.configure(state=action_state)
         self.delete_expense_button.configure(state=action_state)
 
-        for row, item in enumerate(self.expense_items, start=1):
+        for row, index in enumerate(
+            expense_display_order(self.expense_items),
+        ):
+            item = self.expense_items[index]
             if item.stock_quantity == 0:
                 background = "#ffe0e0"
-            elif row - 1 == self.selected_expense_index:
+            elif index == self.selected_expense_index:
                 background = "#d9efff"
             else:
                 background = ENTRY_BG
@@ -3061,9 +3343,10 @@ class PricingApp:
                 cell.grid(row=row, column=column, sticky="nsew")
                 cell.bind(
                     "<Button-1>",
-                    lambda _event, index=row - 1: self._select_expense_row(index),
+                    lambda _event, index=index: self._select_expense_row(index),
                 )
         self.expense_table_body.update_idletasks()
+        self._sync_expense_table_columns()
         self.expense_table_canvas.configure(
             scrollregion=self.expense_table_canvas.bbox("all")
         )
@@ -3079,6 +3362,7 @@ class PricingApp:
             or index >= len(self.expense_items)
         ):
             return
+        self.expense_table_canvas.focus_set()
         self.selected_expense_index = index
         product_name_entry = self.expense_entries["product_name"]
         product_name_entry.delete(0, tk.END)
@@ -3264,7 +3548,8 @@ class PricingApp:
         for widget in self.clients_table_body.winfo_children():
             widget.destroy()
         visible_clients = []
-        for client in self.clients:
+        for index in client_display_order(self.clients):
+            client = self.clients[index]
             values = self._client_table_values(client)
             if _matches_selected_filters(values, self.client_column_filters):
                 visible_clients.append((client, values))
@@ -3328,6 +3613,7 @@ class PricingApp:
         self._update_client_actions()
 
     def _select_client_row(self, client_id: str) -> None:
+        self.clients_table_canvas.focus_set()
         self.selected_client_id = client_id
         self._refresh_clients_tree()
 
@@ -3789,8 +4075,7 @@ class PricingApp:
             state="normal" if self.saved_budgets else "disabled"
         )
         for widget in self.budget_table_body.grid_slaves():
-            if int(widget.grid_info()["row"]) > 0:
-                widget.destroy()
+            widget.destroy()
         if (
             self.selected_budget_index is not None
             and self.selected_budget_index >= len(self.saved_budgets)
@@ -3812,7 +4097,7 @@ class PricingApp:
         if selection_hidden:
             self.selected_budget_index = None
 
-        for row, (index, budget, values) in enumerate(visible_budgets, start=1):
+        for row, (index, budget, values) in enumerate(visible_budgets):
             selected = index == self.selected_budget_index
             if budget.quantity == 0:
                 background = "#ffe0e0"
@@ -3837,6 +4122,7 @@ class PricingApp:
                 cell.budget_index = index
                 cell.grid(row=row, column=column, sticky="nsew")
         self.budget_table_body.update_idletasks()
+        self._sync_budget_table_columns()
         self.budget_table_canvas.configure(
             scrollregion=self.budget_table_canvas.bbox("all")
         )
@@ -3854,8 +4140,147 @@ class PricingApp:
         if selection_hidden:
             self._show_empty_budget_details()
 
+    def _ask_budgets_to_export(self) -> list[SavedBudget] | None:
+        ordered_budgets = [
+            self.saved_budgets[index]
+            for index in budget_display_order(self.saved_budgets)
+        ]
+        dialog, content = self._create_centered_dialog(
+            "Selecionar produtos para exportar",
+            560,
+            540,
+        )
+        self._add_popup_heading(
+            content,
+            "PDF",
+            "Produtos para exportar",
+            "Escolha quais produtos devem aparecer na tabela de preços.",
+        )
+
+        selection_actions = ttk.Frame(content, style="Card.TFrame")
+        selection_actions.pack(fill="x", pady=(0, 8))
+        canvas_frame = ttk.Frame(content, style="Card.TFrame")
+        canvas_frame.pack(fill="both", expand=True)
+        canvas_frame.columnconfigure(0, weight=1)
+        canvas_frame.rowconfigure(0, weight=1)
+        canvas = tk.Canvas(
+            canvas_frame,
+            bg=SURFACE_LIGHT,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            canvas_frame,
+            orient="vertical",
+            command=canvas.yview,
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        items_frame = tk.Frame(canvas, bg=SURFACE_LIGHT)
+        items_window = canvas.create_window(
+            (0, 0),
+            window=items_frame,
+            anchor="nw",
+        )
+        items_frame.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(items_window, width=event.width),
+        )
+        self._bind_widget_mouse_wheel(canvas, canvas)
+        self._bind_widget_mouse_wheel(items_frame, canvas)
+
+        variables: list[tk.BooleanVar] = []
+        for budget in ordered_budgets:
+            variable = tk.BooleanVar(master=dialog, value=True)
+            variables.append(variable)
+            label = budget.piece_name
+            if budget.dimensions:
+                label += f" — {format_piece_dimensions(budget.dimensions)}"
+            checkbox = tk.Checkbutton(
+                items_frame,
+                text=label,
+                variable=variable,
+                anchor="w",
+                justify="left",
+                wraplength=460,
+                bg=SURFACE_LIGHT,
+                fg=TEXT,
+                activebackground=SURFACE_LIGHT,
+                activeforeground=TEXT,
+                selectcolor=SURFACE,
+                font=("Segoe UI", 10),
+                padx=10,
+                pady=5,
+                highlightthickness=0,
+            )
+            checkbox.pack(fill="x", anchor="w")
+            self._bind_widget_mouse_wheel(checkbox, canvas)
+
+        def set_all(selected: bool) -> None:
+            for variable in variables:
+                variable.set(selected)
+
+        ttk.Button(
+            selection_actions,
+            text="Selecionar todos",
+            style="Secondary.TButton",
+            command=lambda: set_all(True),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            selection_actions,
+            text="Limpar seleção",
+            style="Secondary.TButton",
+            command=lambda: set_all(False),
+        ).pack(side="left")
+
+        result: list[SavedBudget] | None = None
+
+        def finish() -> None:
+            nonlocal result
+            selected_budgets = [
+                budget
+                for budget, variable in zip(ordered_budgets, variables)
+                if variable.get()
+            ]
+            if not selected_budgets:
+                messagebox.showwarning(
+                    "Nenhum produto selecionado",
+                    "Selecione pelo menos um produto para exportar.",
+                    parent=dialog,
+                )
+                return
+            result = selected_budgets
+            dialog.destroy()
+
+        actions = ttk.Frame(content, style="Card.TFrame")
+        actions.pack(fill="x", pady=(12, 0))
+        ttk.Button(
+            actions,
+            text="Cancelar",
+            style="Secondary.TButton",
+            command=dialog.destroy,
+        ).pack(side="right", padx=(0, 8))
+        ttk.Button(
+            actions,
+            text="Continuar",
+            style="Primary.TButton",
+            command=finish,
+        ).pack(side="right", padx=(0, 8))
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        self.root.wait_window(dialog)
+        return result
+
     def _export_budgets_pdf(self) -> None:
         if not self.saved_budgets:
+            return
+        selected_budgets = self._ask_budgets_to_export()
+        if selected_budgets is None:
             return
         selected_path = filedialog.asksaveasfilename(
             title="Exportar tabela de orçamentos",
@@ -3869,7 +4294,7 @@ class PricingApp:
         try:
             Path(selected_path).write_bytes(
                 build_budgets_pdf(
-                    self.saved_budgets,
+                    selected_budgets,
                     image_directory=self.budget_image_dir,
                 )
             )
@@ -3886,52 +4311,116 @@ class PricingApp:
             parent=self.root,
         )
 
-    def _refresh_sales_table(self, selected_sale_index: int | None = None) -> None:
+    def _refresh_sales_table(
+        self,
+        selected_sale_index: int | None = None,
+    ) -> None:
         if not hasattr(self, "sales_table_body"):
             return
-        for widget in self.sales_table_body.grid_slaves():
-            widget.destroy()
-        visible_sales = []
+        canvas_height = self.sales_table_canvas.winfo_height()
+        if canvas_height <= 1:
+            return
+        matching_sales = []
         for index, sale in enumerate(self.saved_sales):
             values = self._sale_table_values(sale)
             if _matches_selected_filters(values, self.sales_column_filters):
-                visible_sales.append((index, values))
+                matching_sales.append((index, values))
 
-        visible_indexes = {index for index, _values in visible_sales}
-        self.selected_sale_index = (
-            selected_sale_index
-            if selected_sale_index in visible_indexes
-            else None
-        )
-        for row, (index, values) in enumerate(visible_sales):
-            background = "#d9efff" if index == self.selected_sale_index else ENTRY_BG
-            for column, value in enumerate(values):
-                cell = tk.Label(
-                    self.sales_table_body,
-                    text=value,
-                    bg=background,
-                    fg="#1b1b1b",
-                    font=("Segoe UI", 10),
-                    anchor="w" if column < 3 else "e",
-                    padx=8,
-                    pady=7,
-                    relief="solid",
-                    borderwidth=1,
-                    cursor="hand2",
+        available_height = canvas_height
+        max_rows = max(1, available_height // 23)
+        visible_sales = matching_sales[-max_rows:]
+
+        def render_visible_sales() -> None:
+            self.sales_table_canvas.itemconfigure(
+                self.sales_table_window,
+                height=0,
+            )
+            for widget in self.sales_table_body.grid_slaves():
+                widget.destroy()
+            visible_indexes = {index for index, _values in visible_sales}
+            self.selected_sale_index = (
+                selected_sale_index
+                if selected_sale_index in visible_indexes
+                else None
+            )
+            for row, (index, values) in enumerate(visible_sales):
+                background = (
+                    "#d9efff"
+                    if index == self.selected_sale_index
+                    else ENTRY_BG
                 )
-                cell.grid(row=row, column=column, sticky="nsew")
-                cell.bind(
-                    "<Button-1>",
-                    lambda _event, sale_index=index: self._select_sale(sale_index),
+                for column, value in enumerate(values):
+                    cell = tk.Label(
+                        self.sales_table_body,
+                        text=value,
+                        bg=background,
+                        fg="#1b1b1b",
+                        font=("Segoe UI", 10),
+                        anchor="w" if column < 3 else "e",
+                        padx=8,
+                        pady=7,
+                        width=1,
+                        relief="solid",
+                        borderwidth=1,
+                        cursor="hand2",
+                    )
+                    cell.grid(row=row, column=column, sticky="nsew")
+                    cell.bind(
+                        "<Button-1>",
+                        lambda _event, sale_index=index: self._select_sale(
+                            sale_index
+                        ),
+                    )
+            self.sales_table_body.update_idletasks()
+            self._sync_sales_table_columns()
+            self.sales_table_body.update_idletasks()
+
+        def requested_rows_height() -> int:
+            return sum(
+                max(
+                    (
+                        cell.winfo_reqheight()
+                        for cell in self.sales_table_body.grid_slaves(row=row)
+                    ),
+                    default=0,
                 )
-        self.sales_table_body.update_idletasks()
+                for row in range(len(visible_sales))
+            )
+
+        render_visible_sales()
+        while (
+            len(visible_sales) > 1
+            and requested_rows_height() > available_height
+        ):
+            visible_sales = visible_sales[1:]
+            render_visible_sales()
+
+        self.visible_sales_indexes = [
+            index for index, _values in visible_sales
+        ]
+        displayed_count = len(visible_sales)
+        if displayed_count < len(matching_sales):
+            self.sales_count_label.configure(
+                text=(
+                    f"Exibindo as {displayed_count} vendas mais recentes "
+                    f"de {len(matching_sales)}"
+                )
+            )
+        elif self.sales_column_filters:
+            self.sales_count_label.configure(
+                text=f"{displayed_count} de {len(self.saved_sales)} vendas"
+            )
+        else:
+            noun = "venda registrada" if displayed_count == 1 else "vendas registradas"
+            self.sales_count_label.configure(text=f"{displayed_count} {noun}")
+
         self.delete_sale_button.configure(
             state="normal" if self.selected_sale_index is not None else "disabled"
         )
         self.sales_report_button.configure(
             state="normal" if self.saved_sales else "disabled"
         )
-        if visible_sales:
+        if matching_sales:
             self.sales_empty_label.place_forget()
         else:
             self.sales_empty_label.configure(
@@ -3942,12 +4431,11 @@ class PricingApp:
                 )
             )
             self.sales_empty_label.place(relx=0.5, rely=0.5, anchor="center")
-        self._sync_sales_table_columns()
         self._update_table_canvas_scrollregion(
             self.sales_table_canvas,
             self.sales_table_body,
             self.sales_table_window,
-            len(visible_sales),
+            displayed_count,
         )
 
     def _show_sales_profit_report(self) -> None:
@@ -4151,6 +4639,51 @@ class PricingApp:
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         self.root.wait_window(dialog)
 
+    def _resize_filament_table_canvas(self, event: tk.Event) -> None:
+        self.filament_table_canvas.itemconfigure(
+            self.filament_table_window,
+            width=event.width,
+        )
+        self.root.after_idle(self._sync_filament_table_columns)
+
+    def _sync_filament_table_columns(self) -> None:
+        self._sync_table_columns(
+            self.filament_table_header,
+            self.filament_table_body,
+            (2, 2, 1),
+            (160, 160, 100),
+        )
+
+    def _resize_budget_table_canvas(self, event: tk.Event) -> None:
+        self.budget_table_canvas.itemconfigure(
+            self.budget_table_window,
+            width=max(event.width, 600),
+        )
+        self.root.after_idle(self._sync_budget_table_columns)
+
+    def _sync_budget_table_columns(self) -> None:
+        self._sync_table_columns(
+            self.budget_table_header,
+            self.budget_table_body,
+            (3, 2, 2, 1),
+            (220, 130, 190, 120),
+        )
+
+    def _resize_expense_table_canvas(self, event: tk.Event) -> None:
+        self.expense_table_canvas.itemconfigure(
+            self.expense_table_window,
+            width=event.width,
+        )
+        self.root.after_idle(self._sync_expense_table_columns)
+
+    def _sync_expense_table_columns(self) -> None:
+        self._sync_table_columns(
+            self.expense_table_header,
+            self.expense_table_body,
+            (3, 1, 1, 1),
+            (180, 140, 160, 170),
+        )
+
     def _sync_sales_table_columns(self) -> None:
         self._sync_table_columns(
             self.sales_table_header,
@@ -4158,6 +4691,22 @@ class PricingApp:
             self.sales_table_column_weights,
             (80,) * len(self.sales_table_column_weights),
         )
+
+    def _resize_sales_table_canvas(self, event: tk.Event) -> None:
+        self.sales_table_canvas.itemconfigure(
+            self.sales_table_window,
+            width=event.width,
+        )
+        if self.sales_table_refresh_after_id is not None:
+            self.root.after_cancel(self.sales_table_refresh_after_id)
+        self.sales_table_refresh_after_id = self.root.after(
+            40,
+            self._refresh_sales_table_after_resize,
+        )
+
+    def _refresh_sales_table_after_resize(self) -> None:
+        self.sales_table_refresh_after_id = None
+        self._refresh_sales_table()
 
     @staticmethod
     def _sync_table_columns(
@@ -4229,6 +4778,7 @@ class PricingApp:
         self._schedule_clients_table_column_sync(event)
 
     def _select_sale(self, sale_index: int) -> None:
+        self.sales_table_canvas.focus_set()
         self._refresh_sales_table(selected_sale_index=sale_index)
 
     def _delete_selected_sale(self) -> None:
@@ -4393,6 +4943,14 @@ class PricingApp:
         for label, value in zip(self.budget_cost_value_labels, cost_values):
             label.configure(text=format_currency(value))
 
+    def _select_budget_index(self, index: int) -> None:
+        if index < 0 or index >= len(self.saved_budgets):
+            return
+        self.budget_table_canvas.focus_set()
+        self.selected_budget_index = index
+        self._refresh_saved_budgets()
+        self._select_saved_budget()
+
     def _show_empty_budget_details(self) -> None:
         self.selected_budget_index = None
         self._refresh_saved_budgets()
@@ -4421,9 +4979,7 @@ class PricingApp:
 
         clicked_budget_index = getattr(event.widget, "budget_index", None)
         if isinstance(clicked_budget_index, int):
-            self.selected_budget_index = clicked_budget_index
-            self._refresh_saved_budgets()
-            self._select_saved_budget()
+            self._select_budget_index(clicked_budget_index)
             return
         if self.selected_budget_index is None:
             return
@@ -4453,7 +5009,6 @@ class PricingApp:
             "filament_grams": format_quantity(inputs.filament_grams),
             "quantity": str(inputs.quantity),
             "sale_price_per_piece": format_currency_input(inputs.sale_price_per_piece),
-            "quantity_sold": str(inputs.quantity_sold),
             "duration": f"{inputs.hours:02d}:{inputs.minutes:02d}",
             "extra_cost": format_currency_input(inputs.extra_cost),
             "tax_percent": f"{inputs.tax_percent:.1f}".replace(".", ",") + "%",
@@ -4843,12 +5398,16 @@ class PricingApp:
 
     def _select_filament(self, event: tk.Event) -> None:
         index = getattr(event.widget, "filament_index", None)
-        if (
-            not isinstance(index, int)
-            or index >= len(self.filaments)
-            or self.editing_filament_index is not None
-        ):
+        if not isinstance(index, int):
             return
+        self._select_filament_index(index)
+
+    def _select_filament_index(self, index: int) -> None:
+        if index < 0 or index >= len(self.filaments):
+            return
+        if self.editing_filament_index is not None:
+            return
+        self.filament_table_canvas.focus_set()
         self.selected_filament_index = index
         filament = self.filaments[index]
         if not filament.active:
@@ -5028,8 +5587,7 @@ class PricingApp:
         if not hasattr(self, "filament_table_body"):
             return
         for widget in self.filament_table_body.grid_slaves():
-            if int(widget.grid_info()["row"]) > 0:
-                widget.destroy()
+            widget.destroy()
         if self.selected_filament_index is not None and self.selected_filament_index >= len(self.filaments):
             self.selected_filament_index = None
         if (
@@ -5060,7 +5618,7 @@ class PricingApp:
             self.edit_filament_button.configure(state="disabled")
             self.remove_filament_button.configure(state="disabled")
 
-        for row, (index, filament, values) in enumerate(visible_filaments, start=1):
+        for row, (index, filament, values) in enumerate(visible_filaments):
             if not filament.active:
                 background = "#d6d6d6"
                 foreground = "#666666"
@@ -5116,6 +5674,7 @@ class PricingApp:
                 if filament.active:
                     cell.bind("<Button-1>", self._select_filament)
         self.filament_table_body.update_idletasks()
+        self._sync_filament_table_columns()
         self.filament_table_canvas.configure(
             scrollregion=self.filament_table_canvas.bbox("all")
         )
@@ -5350,10 +5909,10 @@ class PricingApp:
 
         header = ttk.Frame(card, style="Card.TFrame")
         header.grid(row=0, column=0, sticky="ew")
-        ttk.Label(header, text="Dados da impressão", style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(header, text="Dados da impressão", style="PricingCardTitle.TLabel").pack(anchor="w")
 
         form = ttk.Frame(card, style="Card.TFrame")
-        form.grid(row=1, column=0, sticky="nsew")
+        form.grid(row=1, column=0, sticky="nsew", pady=(6, 0))
 
         grid = ttk.Frame(form, style="Card.TFrame")
         grid.pack(fill="x")
@@ -5362,8 +5921,8 @@ class PricingApp:
         self._add_field(
             grid,
             "filament_price_per_kg",
-            "Valor do filamento",
-            "R$ por kg",
+            "Filamento",
+            "R$/kg",
             0,
             0,
             self.pricing_cost_settings["filament_price_per_kg"],
@@ -5372,43 +5931,42 @@ class PricingApp:
             grid,
             "energy_cost_per_hour",
             "Energia",
-            "R$ por hora",
+            "R$/hora",
             0,
             1,
             self.pricing_cost_settings["energy_cost_per_hour"],
         )
-        self._add_field(grid, "filament_grams", "Filamento utilizado", "Gramas no lote", 1, 0)
-        self._add_field(grid, "quantity", "Quantidade de peças", "unidades", 1, 1)
+        self._add_field(grid, "filament_grams", "Filamento usado", "g no lote", 1, 0)
+        self._add_field(grid, "quantity", "Peças", "unidades", 1, 1)
 
         time_group = ttk.Frame(grid, style="Card.TFrame")
-        time_group.grid(row=2, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
-        time_label = ttk.Label(time_group, text="Tempo de impressão do lote", style="Field.TLabel")
-        time_label.pack(fill="x", anchor="w")
-        time_group.bind(
-            "<Configure>",
-            lambda event: time_label.configure(wraplength=max(1, event.width)),
+        time_group.grid(row=2, column=0, sticky="ew", padx=(0, 8), pady=(0, 3))
+        time_label = ttk.Label(
+            time_group,
+            text="Tempo do lote (HH:MM)",
+            style="PricingField.TLabel",
         )
+        time_label.pack(fill="x", anchor="w")
         duration_entry = tk.Entry(
             time_group,
             bg=ENTRY_BG,
             fg=ENTRY_FG,
             insertbackground=ENTRY_FG,
             relief="flat",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             highlightthickness=1,
             highlightbackground=BORDER,
             highlightcolor=ACCENT,
         )
-        duration_entry.pack(fill="x", ipady=5, pady=(4, 2))
+        duration_entry.pack(fill="x", ipady=2, pady=(2, 0))
         self.entries["duration"] = duration_entry
         duration_entry.bind("<FocusOut>", lambda event: self._format_duration_entry(event.widget))
         duration_entry.bind("<Return>", lambda event: self._format_duration_entry(event.widget))
 
         self._add_field(grid, "packaging_cost", "Embalagem", "R$ no lote", 2, 1)
         self._add_field(grid, "extra_cost", "Gastos adicionais", "R$ no lote", 3, 0)
-        self._add_field(grid, "tax_percent", "Taxa adicional", "% sobre subtotal", 3, 1)
-        self._add_field(grid, "sale_price_per_piece", "Valor de venda por unidade", "R$ por peça", 4, 0)
-        self._add_field(grid, "quantity_sold", "Quantidade vendida", "unidades", 4, 1)
+        self._add_field(grid, "tax_percent", "Taxa adicional", "% subtotal", 3, 1)
+        self._add_field(grid, "sale_price_per_piece", "Venda por peça", "R$/unidade", 4, 0)
 
         actions = ttk.Frame(card, style="Card.TFrame")
         actions.grid(row=2, column=0, sticky="ew", pady=(4, 0))
@@ -5417,20 +5975,20 @@ class PricingApp:
             text="",
             bg=SURFACE,
             fg=DANGER,
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 10),
             anchor="w",
         )
-        self.error_label.pack(fill="x", pady=(2, 4))
+        self.error_label.pack(fill="x", pady=(2, 6))
         ttk.Button(
             actions,
             text="Calcular",
-            style="Primary.TButton",
+            style="PricingPrimary.TButton",
             command=self._calculate,
         ).pack(side="left", fill="x", expand=True)
         ttk.Button(
             actions,
             text="Limpar",
-            style="Secondary.TButton",
+            style="PricingSecondary.TButton",
             command=self._clear,
         ).pack(side="left", padx=(8, 0))
 
@@ -5445,12 +6003,21 @@ class PricingApp:
         default: str = "",
     ) -> None:
         field = ttk.Frame(parent, style="Card.TFrame")
-        field.grid(row=row, column=column, sticky="ew", padx=(0, 8) if column == 0 else (8, 0), pady=(0, 8))
-        field_label = ttk.Label(field, text=label, style="Field.TLabel")
-        field_label.pack(fill="x", anchor="w")
-        field.bind(
-            "<Configure>",
-            lambda event: field_label.configure(wraplength=max(1, event.width)),
+        horizontal_padding = (0, 8) if column == 0 else (8, 0)
+        field.grid(
+            row=row,
+            column=column,
+            sticky="ew",
+            padx=horizontal_padding,
+            pady=(0, 3),
+        )
+        field_header = ttk.Frame(field, style="Card.TFrame")
+        field_header.pack(fill="x")
+        ttk.Label(field_header, text=label, style="PricingField.TLabel").pack(
+            side="left", fill="x", expand=True
+        )
+        ttk.Label(field_header, text=helper, style="PricingFieldHint.TLabel").pack(
+            side="right", padx=(4, 0)
         )
         entry = tk.Entry(
             field,
@@ -5458,14 +6025,13 @@ class PricingApp:
             fg=ENTRY_FG,
             insertbackground=ENTRY_FG,
             relief="flat",
-            font=("Segoe UI", 10),
+            font=("Segoe UI", 11),
             highlightthickness=1,
             highlightbackground=BORDER,
             highlightcolor=ACCENT,
         )
         entry.insert(0, default)
-        entry.pack(fill="x", ipady=5, pady=(4, 2))
-        ttk.Label(field, text=helper, style="FieldHint.TLabel").pack(anchor="w")
+        entry.pack(fill="x", ipady=2, pady=(2, 0))
         self.entries[key] = entry
         if key in {
             "filament_price_per_kg",
@@ -5499,49 +6065,63 @@ class PricingApp:
 
     def _build_results(self, card: ttk.Frame) -> None:
         card.columnconfigure(0, weight=1)
-        ttk.Label(card, text="Resumo do orçamento", style="CardTitle.TLabel").pack(
+        ttk.Label(card, text="Resumo do orçamento", style="PricingCardTitle.TLabel").pack(
             anchor="w"
         )
 
         highlights = ttk.Frame(card, style="Card.TFrame")
-        highlights.pack(fill="x", pady=(8, 0))
+        highlights.pack(fill="x", pady=(4, 0))
         highlights.grid_columnconfigure((0, 1), weight=1, uniform="result_cards")
         highlights.grid_rowconfigure((0, 1), weight=1)
         cost_box = self._build_highlight_card(
             highlights, ACCENT_DARK, "#244b70", 0, 0
         )
         self.total_label = self._add_highlight_value(
-            cost_box, "CUSTO TOTAL DO LOTE", ACCENT_DARK, "#b7e0ff", ACCENT, 15
+            cost_box, "CUSTO TOTAL DO LOTE", ACCENT_DARK, "#b7e0ff", ACCENT, 14, 9
         )
         unit_box = self._build_highlight_card(
             highlights, ACCENT_DARK, "#244b70", 0, 1
         )
         self.unit_label = self._add_highlight_value(
-            unit_box, "CUSTO TOTAL POR PEÇA", ACCENT_DARK, "#b7e0ff", ACCENT, 15
+            unit_box, "CUSTO TOTAL POR PEÇA", ACCENT_DARK, "#b7e0ff", ACCENT, 14, 9
         )
         profit_box = self._build_highlight_card(
             highlights, PROFIT_DARK, "#294966", 1, 0
         )
         self.result_labels["total_profit"] = self._add_highlight_value(
-            profit_box, "LUCRO TOTAL", PROFIT_DARK, "#c8bef5", PROFIT_ACCENT, 15
+            profit_box, "LUCRO TOTAL", PROFIT_DARK, "#c8bef5", PROFIT_ACCENT, 14, 9
         )
         profit_per_piece_box = self._build_highlight_card(
             highlights, PROFIT_DARK, "#294966", 1, 1
         )
         self.result_labels["profit_per_piece"] = self._add_highlight_value(
-            profit_per_piece_box, "LUCRO POR PEÇA", PROFIT_DARK, "#c8bef5", PROFIT_ACCENT, 15
+            profit_per_piece_box, "LUCRO POR PEÇA", PROFIT_DARK, "#c8bef5", PROFIT_ACCENT, 14, 9
         )
 
-        ttk.Label(card, text="Composição do custo", style="CardTitle.TLabel").pack(
-            anchor="w", pady=(8, 4)
+        ttk.Label(card, text="Composição do custo", style="PricingSection.TLabel").pack(
+            anchor="w", pady=(2, 1)
         )
-        self._add_result_row(card, "Filamento", "filament")
-        self._add_result_row(card, "Energia", "energy")
-        self._add_result_row(card, "Desgaste e manutenção (R$ 1/h)", "maintenance")
-        self._add_result_row(card, "Gastos adicionais", "extra")
-        self._add_result_row(card, "Embalagem", "packaging")
-        self._add_result_row(card, "Reserva para falhas (10%)", "failure_reserve")
-        self._add_result_row(card, "Taxa", "tax")
+        breakdown = ttk.Frame(card, style="Card.TFrame")
+        breakdown.pack(fill="x")
+        breakdown.grid_columnconfigure(0, weight=1)
+        for index, (label, key) in enumerate(
+            (
+                ("Filamento", "filament"),
+                ("Energia", "energy"),
+                ("Desgaste e manutenção (R$ 1/h)", "maintenance"),
+                ("Gastos adicionais", "extra"),
+                ("Embalagem", "packaging"),
+                ("Reserva para falhas (10%)", "failure_reserve"),
+                ("Taxa", "tax"),
+            )
+        ):
+            self._add_result_row(
+                breakdown,
+                label,
+                key,
+                index,
+                0,
+            )
         self.save_budget_button = tk.Button(
             card,
             text="Salvar orçamento",
@@ -5550,15 +6130,15 @@ class PricingApp:
             fg=BG,
             activebackground="#8acbff",
             activeforeground=BG,
-            font=("Segoe UI Semibold", 10),
+            font=("Segoe UI Semibold", 11),
             padx=16,
-            pady=9,
+            pady=5,
             borderwidth=0,
             relief="flat",
             highlightthickness=0,
             cursor="hand2",
         )
-        self.save_budget_button.pack(side="bottom", anchor="e", pady=(8, 0))
+        self.save_budget_button.pack(side="bottom", anchor="e", pady=(4, 0))
 
     def _build_highlight_card(
         self,
@@ -5572,7 +6152,7 @@ class PricingApp:
             parent,
             bg=background,
             padx=8,
-            pady=6,
+            pady=4,
             highlightthickness=1,
             highlightbackground=border,
         )
@@ -5581,7 +6161,7 @@ class PricingApp:
             column=column,
             sticky="nsew",
             padx=(0, 4) if column == 0 else (4, 0),
-            pady=(0, 4) if row == 0 else (4, 0),
+            pady=(0, 3) if row == 0 else (3, 0),
         )
         return box
 
@@ -5593,17 +6173,18 @@ class PricingApp:
         title_color: str,
         value_color: str,
         value_size: int,
+        title_size: int = 8,
     ) -> tk.Label:
         title_label = tk.Label(
             parent,
             text=title,
             bg=background,
             fg=title_color,
-            font=("Segoe UI Semibold", 9),
+            font=("Segoe UI Semibold", title_size),
             anchor="w",
             justify="left",
         )
-        title_label.pack(fill="x")
+        title_label.pack(fill="x", expand=True)
         title_label.bind(
             "<Configure>",
             lambda event: title_label.configure(wraplength=max(70, event.width)),
@@ -5616,20 +6197,33 @@ class PricingApp:
             font=("Segoe UI Semibold", value_size),
             anchor="w",
         )
-        value.pack(fill="x", pady=(2, 0))
+        value.pack(fill="x", expand=True)
         return value
 
-    def _add_result_row(self, parent: ttk.Frame, label: str, key: str) -> None:
+    def _add_result_row(
+        self,
+        parent: ttk.Frame,
+        label: str,
+        key: str,
+        row_index: int,
+        column: int,
+    ) -> None:
         row = ttk.Frame(parent, style="Card.TFrame")
-        row.pack(fill="x", pady=1)
-        description = ttk.Label(row, text=label, style="Breakdown.TLabel")
-        description.pack(side="left")
+        row.grid(
+            row=row_index,
+            column=column,
+            sticky="ew",
+            padx=(0, 8) if column == 0 else (8, 0),
+        )
+        row.columnconfigure(0, weight=1)
+        description = ttk.Label(row, text=label, style="PricingBreakdown.TLabel")
+        description.grid(row=0, column=0, sticky="ew")
         row.bind(
             "<Configure>",
-            lambda event: description.configure(wraplength=max(80, event.width - 110)),
+            lambda event: description.configure(wraplength=max(80, event.width - 90)),
         )
-        value = ttk.Label(row, text="R$ 0,00", style="Value.TLabel")
-        value.pack(side="right")
+        value = ttk.Label(row, text="R$ 0,00", style="PricingValue.TLabel")
+        value.grid(row=0, column=1, sticky="e", padx=(8, 0))
         self.result_labels[key] = value
 
     def _read_values(self) -> PricingInputs:
@@ -5675,13 +6269,13 @@ class PricingApp:
         if hours < 0 or not 0 <= minutes <= 59:
             raise ValueError("Informe o tempo no formato HH:MM, com minutos entre 00 e 59.")
 
+        quantity = integer_field("quantity", "Quantidade de peças")
         return PricingInputs(
             filament_price_per_kg=decimal_field("filament_price_per_kg", "Valor do filamento"),
             energy_cost_per_hour=decimal_field("energy_cost_per_hour", "Energia"),
             filament_grams=decimal_field("filament_grams", "Filamento utilizado"),
-            quantity=integer_field("quantity", "Quantidade de peças"),
+            quantity=quantity,
             sale_price_per_piece=decimal_field("sale_price_per_piece", "Valor de venda por unidade"),
-            quantity_sold=integer_field("quantity_sold", "Quantidade vendida"),
             hours=hours,
             minutes=minutes,
             extra_cost=decimal_field("extra_cost", "Gastos adicionais", optional=True),
