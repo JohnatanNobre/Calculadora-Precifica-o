@@ -83,7 +83,10 @@ def _next_table_item(
 
 
 def _alphabetical_sort_key(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", value.casefold())
+    normalized = unicodedata.normalize(
+        "NFKD",
+        value.strip().casefold(),
+    )
     return "".join(
         character
         for character in normalized
@@ -369,6 +372,27 @@ def format_piece_dimensions(value: str) -> str:
             measurement = measurement[:-2].rstrip()
         formatted_parts.append(f"{measurement} cm")
     return " x ".join(formatted_parts)
+
+
+def has_valid_piece_dimensions(value: str | None) -> bool:
+    if not value:
+        return False
+    normalized = value.lower().replace("×", "x")
+    parts = normalized.split("x")
+    if len(parts) != 3:
+        return False
+    measurements: list[Decimal] = []
+    for part in parts:
+        measurement = re.sub(r"[^\d,.\-]", "", part.strip())
+        measurement = measurement.replace(".", "").replace(",", ".")
+        try:
+            parsed = Decimal(measurement)
+        except InvalidOperation:
+            return False
+        if not parsed.is_finite() or parsed <= 0:
+            return False
+        measurements.append(parsed)
+    return all(measurement > 0 for measurement in measurements)
 
 
 def find_budget_by_name(
@@ -922,9 +946,7 @@ def build_budgets_pdf(
     image_directory: Path | None = None,
 ) -> bytes:
     logo_data = _resource_path("forja_nobre_logo_pdf.jpg").read_bytes()
-    ordered_budgets = [
-        budgets[index] for index in budget_display_order(budgets)
-    ]
+    ordered_budgets = list(budgets)
     image_directory = image_directory or (
         Path.home() / ".forja_nobre_3d" / "imagens_orcamentos"
     )
@@ -1569,6 +1591,11 @@ class PricingApp:
         self.sales_column_filters: dict[int, set[str]] = {}
         self.client_column_filters: dict[int, set[str]] = {}
         self.filament_column_filters: dict[int, set[str]] = {}
+        self.filament_column_sorts: dict[int, str] = {}
+        self.budget_column_sorts: dict[int, str] = {}
+        self.sales_column_sorts: dict[int, str] = {}
+        self.client_column_sorts: dict[int, str] = {}
+        self.expense_column_sorts: dict[int, str] = {}
         self.table_scroll_canvases: list[tk.Canvas] = []
         self.filament_table_header: tk.Frame
         self.budget_table_canvas: tk.Canvas
@@ -1892,11 +1919,12 @@ class PricingApp:
         get_values: Callable[[], list[str]],
         filters: dict[int, set[str]],
         refresh: Callable[[], None],
+        sorts: dict[int, str] | None = None,
     ) -> tk.Menubutton:
         header = tk.Menubutton(
             parent,
             text=heading,
-            bg="#244b70" if column in filters else ACCENT_DARK,
+            bg="#244b70" if sorts is not None and column in sorts else ACCENT_DARK,
             fg=TEXT,
             activebackground="#244b70",
             activeforeground=TEXT,
@@ -1919,55 +1947,203 @@ class PricingApp:
         )
 
         def populate_menu() -> None:
-            values = sorted(set(get_values()), key=str.casefold)
+            values = sorted(
+                set(get_values()),
+                key=_alphabetical_sort_key,
+            )
             menu.delete(0, tk.END)
-            menu.add_command(
-                label="Selecionar tudo",
-                command=lambda: set_all(True),
-            )
-            menu.add_command(
-                label="Limpar seleção",
-                command=lambda: set_all(False),
-            )
-            menu.add_separator()
-            variables = {
-                value: tk.BooleanVar(
-                    master=self.root,
-                    value=column not in filters or value in filters[column],
-                )
-                for value in values
-            }
+            if sorts is None:
+                sorts_active: dict[int, str] = {}
+            else:
+                sorts_active = sorts
 
-            def apply_selection() -> None:
-                selected = {
-                    value for value, variable in variables.items() if variable.get()
-                }
-                if len(selected) == len(values):
-                    filters.pop(column, None)
+            def apply_sort(mode: str) -> None:
+                if mode == "original":
+                    sorts_active.pop(column, None)
                     header.configure(bg=ACCENT_DARK)
                 else:
-                    filters[column] = selected
+                    sorts_active[column] = mode
                     header.configure(bg="#244b70")
                 refresh()
 
-            def set_all(selected: bool) -> None:
-                for variable in variables.values():
-                    variable.set(selected)
-                apply_selection()
-
-            if not values:
-                menu.add_command(label="Sem valores", state="disabled")
-            for value, variable in variables.items():
-                menu.add_checkbutton(
-                    label=value,
-                    variable=variable,
-                    command=apply_selection,
+            numeric_values = bool(values) and all(
+                self._parse_table_sort_value(value) is not None
+                for value in values
+                if value != "—"
+            )
+            menu.add_command(
+                label="Ordenação original",
+                command=lambda: apply_sort("original"),
+            )
+            menu.add_separator()
+            if numeric_values:
+                menu.add_command(
+                    label="Menor para maior",
+                    command=lambda: apply_sort("asc"),
+                )
+                menu.add_command(
+                    label="Maior para menor",
+                    command=lambda: apply_sort("desc"),
+                )
+            else:
+                menu.add_command(
+                    label="A - Z",
+                    command=lambda: apply_sort("asc"),
+                )
+                menu.add_command(
+                    label="Z - A",
+                    command=lambda: apply_sort("desc"),
                 )
 
         menu.configure(postcommand=populate_menu)
         header.configure(menu=menu)
         header.grid(row=0, column=column, sticky="nsew")
         return header
+
+    @staticmethod
+    def _parse_table_sort_value(value: str) -> Decimal | None:
+        cleaned = value.strip()
+        if not cleaned or cleaned == "—":
+            return None
+
+        date_match = re.fullmatch(r"(\d{2}/\d{2}/\d{4})(?:\s+(\d{2}:\d{2}))?", cleaned)
+        if date_match:
+            try:
+                parsed = datetime.strptime(
+                    cleaned,
+                    "%d/%m/%Y %H:%M" if date_match.group(2) else "%d/%m/%Y",
+                )
+                return Decimal(str(parsed.timestamp()))
+            except (ValueError, OverflowError):
+                pass
+
+        currency_match = re.fullmatch(
+            r"(?:R\$\s*)?([+\-]?\d[\d.]*(?:,\d+)?)",
+            cleaned,
+        )
+        if currency_match:
+            number = currency_match.group(1).replace(".", "").replace(",", ".")
+            try:
+                return Decimal(number)
+            except InvalidOperation:
+                pass
+        return None
+
+    def _sort_table_indexes(
+        self,
+        indexes: list[int],
+        column: int,
+        sorts: dict[int, str],
+        get_value: Callable[[int], str],
+    ) -> list[int]:
+        mode = sorts.get(column)
+        if not mode:
+            return indexes
+
+        def sort_key(index: int) -> tuple[int, object]:
+            value = get_value(index)
+            parsed = self._parse_table_sort_value(value)
+            if parsed is not None:
+                return (0, parsed)
+            if value == "—":
+                return (2, "")
+            return (1, _alphabetical_sort_key(value))
+
+        return sorted(
+            indexes,
+            key=sort_key,
+            reverse=mode == "desc",
+        )
+
+    def _budget_table_display_indexes(self) -> list[int]:
+        if not self.budget_column_sorts:
+            return budget_display_order(self.saved_budgets)
+
+        base_indexes = list(range(len(self.saved_budgets)))
+        for column in sorted(self.budget_column_sorts, reverse=True):
+            base_indexes = self._sort_table_indexes(
+                base_indexes,
+                column,
+                self.budget_column_sorts,
+                lambda index, column=column: self._budget_table_values(
+                    self.saved_budgets[index]
+                )[column],
+            )
+
+        available_indexes = [
+            index
+            for index in base_indexes
+            if self.saved_budgets[index].quantity is not None
+            and self.saved_budgets[index].quantity != 0
+        ]
+        unavailable_indexes = [
+            index
+            for index in base_indexes
+            if self.saved_budgets[index].quantity is None
+            or self.saved_budgets[index].quantity == 0
+        ]
+        return available_indexes + unavailable_indexes
+
+    def _filament_table_display_indexes(self) -> list[int]:
+        base_indexes = list(range(len(self.filaments)))
+        if self.filament_column_sorts:
+            for column in sorted(self.filament_column_sorts, reverse=True):
+                base_indexes = self._sort_table_indexes(
+                    base_indexes,
+                    column,
+                    self.filament_column_sorts,
+                    lambda index, column=column: self._filament_table_values(
+                        self.filaments[index]
+                    )[column],
+                )
+        else:
+            base_indexes = filament_display_order(self.filaments)
+
+        available_indexes = [
+            index
+            for index in base_indexes
+            if self.filaments[index].active
+        ]
+        unavailable_indexes = [
+            index
+            for index in base_indexes
+            if not self.filaments[index].active
+        ]
+        return available_indexes + unavailable_indexes
+
+    def _expense_table_display_indexes(self) -> list[int]:
+        base_indexes = list(range(len(self.expense_items)))
+        if self.expense_column_sorts:
+            for column in sorted(self.expense_column_sorts, reverse=True):
+                base_indexes = self._sort_table_indexes(
+                    base_indexes,
+                    column,
+                    self.expense_column_sorts,
+                    lambda index, column=column: (
+                        self.expense_items[index].product_name,
+                        format_currency(self.expense_items[index].total_value),
+                        (
+                            format_currency(self.expense_items[index].unit_value)
+                            if self.expense_items[index].unit_value is not None
+                            else "—"
+                        ),
+                        str(self.expense_items[index].stock_quantity),
+                    )[column],
+                )
+        else:
+            base_indexes = expense_display_order(self.expense_items)
+
+        available_indexes = [
+            index
+            for index in base_indexes
+            if self.expense_items[index].stock_quantity != 0
+        ]
+        unavailable_indexes = [
+            index
+            for index in base_indexes
+            if self.expense_items[index].stock_quantity == 0
+        ]
+        return available_indexes + unavailable_indexes
 
     @staticmethod
     def _budget_table_values(budget: SavedBudget) -> tuple[str, ...]:
@@ -2143,7 +2319,7 @@ class PricingApp:
             self.filament_table_body,
             lambda: [
                 index
-                for index in filament_display_order(self.filaments)
+                for index in self._filament_table_display_indexes()
                 if self.filaments[index].active
                 and _matches_selected_filters(
                     self._filament_table_values(self.filaments[index]),
@@ -2159,7 +2335,7 @@ class PricingApp:
             self.budget_table_body,
             lambda: [
                 index
-                for index in budget_display_order(self.saved_budgets)
+                for index in self._budget_table_display_indexes()
                 if _matches_selected_filters(
                     self._budget_table_values(self.saved_budgets[index]),
                     self.budget_column_filters,
@@ -2193,7 +2369,7 @@ class PricingApp:
         self._bind_table_keyboard_navigation(
             self.expense_table_canvas,
             self.expense_table_body,
-            lambda: expense_display_order(self.expense_items),
+            lambda: self._expense_table_display_indexes(),
             lambda: self.selected_expense_index,
             self._select_expense_row,
         )
@@ -2317,6 +2493,7 @@ class PricingApp:
                 ],
                 filters=self.filament_column_filters,
                 refresh=self._refresh_filament_tree,
+                sorts=self.filament_column_sorts,
             )
 
         scrollbar = ttk.Scrollbar(
@@ -2447,6 +2624,7 @@ class PricingApp:
                 ],
                 filters=self.budget_column_filters,
                 refresh=self._refresh_saved_budgets,
+                sorts=self.budget_column_sorts,
             )
         self.budgets_empty_label = ttk.Label(
             self.budget_table_canvas,
@@ -2676,6 +2854,7 @@ class PricingApp:
                 ],
                 filters=self.sales_column_filters,
                 refresh=self._refresh_sales_table,
+                sorts=self.sales_column_sorts,
             )
             header_cell.configure(
                 font=("Segoe UI Semibold", 8),
@@ -2868,6 +3047,7 @@ class PricingApp:
                     ],
                     filters=self.client_column_filters,
                     refresh=self._refresh_clients_tree,
+                    sorts=self.client_column_sorts,
                 )
             else:
                 tk.Label(
@@ -3042,18 +3222,24 @@ class PricingApp:
                     weight=weight,
                     minsize=minsize,
                 )
-            tk.Label(
+            self._create_table_filter_header(
                 self.expense_table_header,
-                text=heading,
-                bg=ACCENT_DARK,
-                fg=TEXT,
-                font=("Segoe UI Semibold", 10),
+                column=column,
+                heading=heading,
                 anchor="w" if column == 0 else "center",
-                padx=8,
-                pady=7,
-                relief="solid",
-                borderwidth=1,
-            ).grid(row=0, column=column, sticky="nsew")
+                get_values=lambda column=column: [
+                    (
+                        item.product_name,
+                        format_currency(item.total_value),
+                        format_currency(item.unit_value) if item.unit_value is not None else "—",
+                        str(item.stock_quantity),
+                    )[column]
+                    for item in self.expense_items
+                ],
+                filters={},
+                refresh=self._refresh_expenses_table,
+                sorts=self.expense_column_sorts,
+            )
         self.expense_table_body.bind(
             "<Configure>",
             lambda _event: self.expense_table_canvas.configure(
@@ -3305,12 +3491,10 @@ class PricingApp:
         self.edit_expense_button.configure(state=action_state)
         self.delete_expense_button.configure(state=action_state)
 
-        for row, index in enumerate(
-            expense_display_order(self.expense_items),
-        ):
+        for row, index in enumerate(self._expense_table_display_indexes()):
             item = self.expense_items[index]
             if item.stock_quantity == 0:
-                background = "#ffe0e0"
+                background = "#ff8f8f"
             elif index == self.selected_expense_index:
                 background = "#d9efff"
             else:
@@ -3548,7 +3732,20 @@ class PricingApp:
         for widget in self.clients_table_body.winfo_children():
             widget.destroy()
         visible_clients = []
-        for index in client_display_order(self.clients):
+        base_indexes = list(range(len(self.clients)))
+        if not self.client_column_sorts:
+            base_indexes = client_display_order(self.clients)
+        else:
+            for column in sorted(self.client_column_sorts, reverse=True):
+                base_indexes = self._sort_table_indexes(
+                    base_indexes,
+                    column,
+                    self.client_column_sorts,
+                    lambda index, column=column: self._client_table_values(
+                        self.clients[index]
+                    )[column],
+                )
+        for index in base_indexes:
             client = self.clients[index]
             values = self._client_table_values(client)
             if _matches_selected_filters(values, self.client_column_filters):
@@ -4083,7 +4280,7 @@ class PricingApp:
             self.selected_budget_index = None
 
         visible_budgets = []
-        for index in budget_display_order(self.saved_budgets):
+        for index in self._budget_table_display_indexes():
             budget = self.saved_budgets[index]
             values = self._budget_table_values(budget)
             if _matches_selected_filters(values, self.budget_column_filters):
@@ -4100,7 +4297,7 @@ class PricingApp:
         for row, (index, budget, values) in enumerate(visible_budgets):
             selected = index == self.selected_budget_index
             if budget.quantity == 0:
-                background = "#ffe0e0"
+                background = "#ff8f8f"
             elif selected:
                 background = "#d9efff"
             else:
@@ -4143,8 +4340,20 @@ class PricingApp:
     def _ask_budgets_to_export(self) -> list[SavedBudget] | None:
         ordered_budgets = [
             self.saved_budgets[index]
-            for index in budget_display_order(self.saved_budgets)
+            for index in self._budget_table_display_indexes()
+            if has_valid_piece_dimensions(self.saved_budgets[index].dimensions)
+            and _matches_selected_filters(
+                self._budget_table_values(self.saved_budgets[index]),
+                self.budget_column_filters,
+            )
         ]
+        if not ordered_budgets:
+            messagebox.showwarning(
+                "Nenhum produto disponível",
+                "Não há orçamentos com medidas válidas para exportar.",
+                parent=self.root,
+            )
+            return None
         dialog, content = self._create_centered_dialog(
             "Selecionar produtos para exportar",
             560,
@@ -4199,8 +4408,10 @@ class PricingApp:
             variable = tk.BooleanVar(master=dialog, value=True)
             variables.append(variable)
             label = budget.piece_name
-            if budget.dimensions:
+            if budget.dimensions and budget.dimensions.strip():
                 label += f" — {format_piece_dimensions(budget.dimensions)}"
+            else:
+                label += " — Medidas não informadas"
             checkbox = tk.Checkbutton(
                 items_frame,
                 text=label,
@@ -4326,9 +4537,29 @@ class PricingApp:
             if _matches_selected_filters(values, self.sales_column_filters):
                 matching_sales.append((index, values))
 
+        if self.sales_column_sorts:
+            base_indexes = [index for index, _values in matching_sales]
+            for column in sorted(self.sales_column_sorts, reverse=True):
+                base_indexes = self._sort_table_indexes(
+                    base_indexes,
+                    column,
+                    self.sales_column_sorts,
+                    lambda index, column=column: self._sale_table_values(
+                        self.saved_sales[index]
+                    )[column],
+                )
+            matching_sales = [
+                (index, self._sale_table_values(self.saved_sales[index]))
+                for index in base_indexes
+            ]
+
         available_height = canvas_height
         max_rows = max(1, available_height // 23)
-        visible_sales = matching_sales[-max_rows:]
+        visible_sales = (
+            matching_sales[:max_rows]
+            if self.sales_column_sorts
+            else matching_sales[-max_rows:]
+        )
 
         def render_visible_sales() -> None:
             self.sales_table_canvas.itemconfigure(
@@ -4392,14 +4623,18 @@ class PricingApp:
             len(visible_sales) > 1
             and requested_rows_height() > available_height
         ):
-            visible_sales = visible_sales[1:]
+            visible_sales = (
+                visible_sales[:-1]
+                if self.sales_column_sorts
+                else visible_sales[1:]
+            )
             render_visible_sales()
 
         self.visible_sales_indexes = [
             index for index, _values in visible_sales
         ]
         displayed_count = len(visible_sales)
-        if displayed_count < len(matching_sales):
+        if displayed_count < len(matching_sales) and not self.sales_column_sorts:
             self.sales_count_label.configure(
                 text=(
                     f"Exibindo as {displayed_count} vendas mais recentes "
@@ -5488,7 +5723,7 @@ class PricingApp:
         if additional_brand:
             brands.setdefault(additional_brand.casefold(), additional_brand)
         return (
-            *sorted(brands.values(), key=str.casefold),
+            *sorted(brands.values(), key=_alphabetical_sort_key),
             ADD_FILAMENT_BRAND_OPTION,
         )
 
@@ -5600,7 +5835,7 @@ class PricingApp:
         self.edit_filament_button.configure(state=button_state)
         self.remove_filament_button.configure(state=button_state)
         visible_filaments = []
-        for index in filament_display_order(self.filaments):
+        for index in self._filament_table_display_indexes():
             filament = self.filaments[index]
             values = self._filament_table_values(filament)
             if _matches_selected_filters(values, self.filament_column_filters):
